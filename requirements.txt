@@ -3,6 +3,14 @@ nibabel
 torch
 torchvision
 numpy
+scipy
+pandas
+scikit-learn
 matplotlib
+seaborn
 PyYAML
 monai
+tqdm
+onnx
+onnxruntime
+pytest

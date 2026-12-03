@@ -2,19 +2,22 @@ import torch
 from src.model import get_model, count_parameters
 from src.dataset import load_config
 
-config = load_config("configs/config.yaml")
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Using device: {device}")
 
-model = get_model(config).to(device)
-count_parameters(model)
+def test_model_forward_pass():
+    config = load_config("configs/config.yaml")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Simulate one batch
-dummy_input = torch.randn(1, 4, 128, 128, 128).to(device)
+    model = get_model(config).to(device)
+    trainable_params = count_parameters(model)
+    assert trainable_params > 0
 
-with torch.no_grad():
-    output = model(dummy_input)
+    dummy_input = torch.randn(1, 4, 128, 128, 128, device=device)
+    with torch.no_grad():
+        output = model(dummy_input)
 
-print(f"\nInput shape:  {dummy_input.shape}")
-print(f"Output shape: {output.shape}")  # should be [1, 4, 128, 128, 128]
-print("✅ Model forward pass successful!")
+    assert output.shape == (1, 4, 128, 128, 128)
+
+
+if __name__ == "__main__":
+    test_model_forward_pass()
+    print("✅ Model forward pass successful!")

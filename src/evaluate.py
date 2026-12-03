@@ -4,89 +4,100 @@ from tqdm import tqdm
 
 from src.dataset import load_config, get_dataloaders
 from src.model import get_model
+from torch.amp import autocast
+
+def _binary_dice(pred_bool: torch.Tensor, target_bool: torch.Tensor) -> float:
+    intersection = (pred_bool & target_bool).sum().item()
+    total_voxels = pred_bool.sum().item() + target_bool.sum().item()
+    if total_voxels == 0:
+        return np.nan
+    return (2.0 * intersection) / total_voxels
+
 
 def calculate_dice(preds, targets, num_classes=4):
-    """Calculates the Dice score for each class individually."""
+    """Backward-compatible per-class Dice score [NCR, ED, ET]."""
     dice_scores = []
-    
-    # We skip class 0 (background) and only evaluate the tumor regions (1, 2, 3)
     for cls in range(1, num_classes):
-        pred_mask = (preds == cls).float()
-        target_mask = (targets == cls).float()
-        
-        intersection = (pred_mask * target_mask).sum()
-        total_pixels = pred_mask.sum() + target_mask.sum()
-        
-        if total_pixels == 0:
-            # If the class isn't in the target or prediction, score is technically perfect 1.0
-            dice = 1.0 
-        else:
-            # Calculate dice and instantly convert the PyTorch tensor to a standard float
-            dice = ((2. * intersection) / total_pixels).item()
-            
-        dice_scores.append(dice)
-        
+        score = _binary_dice(preds == cls, targets == cls)
+        dice_scores.append(1.0 if np.isnan(score) else score)
     return dice_scores
+
+
+def calculate_brats_regions(preds: torch.Tensor, targets: torch.Tensor) -> dict:
+    """
+    Computes both individual sub-region Dice (NCR, ED, ET) and
+    official BraTS hierarchical composite regions (WT, TC, ET).
+    """
+    ncr = _binary_dice(preds == 1, targets == 1)
+    ed = _binary_dice(preds == 2, targets == 2)
+    et = _binary_dice(preds == 3, targets == 3)
+
+    wt = _binary_dice(preds > 0, targets > 0)
+    tc = _binary_dice((preds == 1) | (preds == 3), (targets == 1) | (targets == 3))
+
+    return {"WT": wt, "TC": tc, "ET": et, "NCR": ncr, "ED": ed}
+
 
 def evaluate():
     config = load_config("configs/config.yaml")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"🔬 Starting Evaluation on device: {device}")
+    use_amp = device.type == "cuda"
+    print(f"🔬 Starting Evaluation on device: {device} (AMP={use_amp})")
 
-    # 1. Load the Validation Data
-    print("Loading validation dataset...")
     _, val_loader = get_dataloaders(config)
-
-    # 2. Initialize Model and Load Your 12th Epoch Weights
     model = get_model(config).to(device)
-    
-    # NOTE: Update this path if your weights were saved somewhere else!
-    weight_path = f"{config['paths']['checkpoint_dir']}/unet_epoch_32.pth"   
+
+    weight_path = f"{config['paths']['checkpoint_dir']}/unet_epoch_32.pth"
     print(f"Loading weights from: {weight_path}")
-    model.load_state_dict(torch.load(weight_path, map_location=device))
-    
-    model.eval() # Set model to evaluation mode (turns off dropout/batchnorm updates)
+    model.load_state_dict(torch.load(weight_path, map_location=device, weights_only=True))
+    model.eval()
 
-    all_dice_scores = []
+    region_records = {k: [] for k in ["WT", "TC", "ET", "NCR", "ED"]}
+    skipped = 0
 
-    print("Running inference on unseen patients...")
-    with torch.no_grad(): # Turn off gradients to save massive amounts of VRAM
-        val_loop = tqdm(val_loader, desc="Evaluating")
-        for batch in val_loop:
-            images = batch['image'].to(device)
-            masks = batch['seg'].to(device)
-            
-            # Remove the channel dimension from masks [B, 1, D, H, W] -> [B, D, H, W]
-            if masks.dim() == 5:
-                masks = masks.squeeze(1)
+    with torch.no_grad():
+        for batch in tqdm(val_loader, desc="Evaluating"):
+            try:
+                images = batch["image"].to(device, non_blocking=True)
+                masks = batch["seg"].to(device, non_blocking=True)
 
-            # --- THE BRATS FIX ---
-            masks[masks == 4] = 3
+                if images.shape[1] != 4:
+                    skipped += 1
+                    continue
 
-            # Forward pass
-            outputs = model(images)
-            
-            # Convert logits to actual class predictions (0, 1, 2, or 3)
-            # outputs shape: [B, 4, D, H, W] -> preds shape: [B, D, H, W]
-            preds = torch.argmax(outputs, dim=1)
+                if masks.dim() == 5:
+                    masks = masks.squeeze(1)
+                masks[masks == 4] = 3
 
-            # Calculate Dice for this patient
-            batch_dice = calculate_dice(preds, masks, num_classes=4)
-            all_dice_scores.append(batch_dice)
+                with autocast("cuda", enabled=use_amp):
+                    outputs = model(images)
 
-    # Calculate the average across all validation patients
-    mean_dice = np.mean(all_dice_scores, axis=0)
-    
-    print("\n" + "="*40)
-    print("🏆 FINAL VALIDATION DICE SCORES 🏆")
-    print("="*40)
-    print(f"NCR (Necrotic Core):   {mean_dice[0]:.4f}")
-    print(f"ED  (Edema):           {mean_dice[1]:.4f}")
-    print(f"ET  (Enhancing Tumor): {mean_dice[2]:.4f}")
-    print(f"Average Tumor Score:   {np.mean(mean_dice):.4f}")
-    print("="*40)
+                preds = torch.argmax(outputs, dim=1)
+
+                metrics = calculate_brats_regions(preds, masks)
+                for k, val in metrics.items():
+                    if not np.isnan(val):
+                        region_records[k].append(val)
+
+            except Exception as e:
+                skipped += 1
+                print(f"\n⚠️ Skipping validation patient due to error: {e}")
+                continue
+
+    if skipped > 0:
+        print(f"\n🛡️ Data Shield bypassed {skipped} corrupted validation volume(s).")
+
+    print("\n" + "=" * 48)
+    print("🏆 FINAL VALIDATION DICE SCORES (BraTS) 🏆")
+    print("=" * 48)
+    print(f"Whole Tumor (WT = NCR+ED+ET): {np.mean(region_records['WT']):.4f}")
+    print(f"Tumor Core  (TC = NCR+ET):    {np.mean(region_records['TC']):.4f}")
+    print(f"Enhancing   (ET):             {np.mean(region_records['ET']):.4f}")
+    print("-" * 48)
+    print(f"Necrotic Core (NCR):          {np.mean(region_records['NCR']):.4f}")
+    print(f"Peritumoral Edema (ED):       {np.mean(region_records['ED']):.4f}")
+    print("=" * 48)
+
 
 if __name__ == "__main__":
     evaluate()
-
-#python -m src.evaluate

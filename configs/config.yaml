@@ -1,7 +1,9 @@
 data:
   data_dir: "E:/Codes/CV project/training_data1_v2"
+  fallback_dir: "local_val_data"
   train_ratio: 0.85
   val_ratio: 0.15
+  seed: 42
 
 modalities:
   - t1c
@@ -21,7 +23,7 @@ training:
   batch_size: 1
   num_workers: 0
   max_epochs: 100
-  val_interval: 1 
+  val_interval: 1
   learning_rate: 0.0001
   weight_decay: 0.00001
   mixed_precision: true
