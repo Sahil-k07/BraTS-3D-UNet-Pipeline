@@ -21,3 +21,5 @@ validation_data*/
 BraTS*/
 *.zip
 *.csv
+*.onnx
+*.rar
